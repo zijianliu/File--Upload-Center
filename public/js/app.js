@@ -46,19 +46,29 @@
 
     const statusClass = 'status-' + uploader.status;
 
+    const showHashProgress = uploader.status === STATUS.HASHING && uploader.hashProgress > 0;
+
+    const progressDisplay = showHashProgress
+      ? `<div class="hash-progress" style="--hash-p:${uploader.hashProgress}%">哈希: ${uploader.hashProgress}%</div>`
+      : `<div class="progress-bar">
+           <div class="progress-fill" style="width:${uploader.progress}%"></div>
+         </div>`;
+
+    const chunkDisplay = uploader.status === STATUS.HASHING
+      ? `<span>${formatSize(uploader.file.size)}</span>`
+      : `<span>${formatSize(uploader.uploadedBytes)} / ${formatSize(uploader.file.size)}</span>
+         <span>${uploader.progress}%</span>
+         <span>分片: ${uploader.uploadedChunkIndexes.size} / ${uploader.totalChunks}</span>`;
+
     item.innerHTML = `
       <div class="file-header">
         <span class="file-name" title="${uploader.file.name}">${uploader.file.name}</span>
         <span class="file-status ${statusClass}">${statusText[uploader.status] || uploader.status}</span>
       </div>
-      <div class="progress-bar">
-        <div class="progress-fill" style="width:${uploader.progress}%"></div>
-      </div>
+      ${progressDisplay}
       <div class="file-meta">
         <div class="info">
-          <span>${formatSize(uploader.uploadedSize)} / ${formatSize(uploader.file.size)}</span>
-          <span>${uploader.progress}%</span>
-          <span>分片: ${uploader.uploadedChunks.size} / ${uploader.totalChunks}</span>
+          ${chunkDisplay}
         </div>
         <div class="file-actions">
           ${renderActions(uploader)}
@@ -73,18 +83,27 @@
     const s = uploader.status;
     const isFinal = s === STATUS.SUCCESS || s === STATUS.FAILED || s === STATUS.CANCELED;
 
-    let actions = '';
+    if (isFinal) return '';
 
-    if (!isFinal) {
-      if (s === STATUS.PAUSED) {
-        actions += '<button class="btn btn-resume" data-action="resume">继续</button>';
-      } else if (s === STATUS.UPLOADING || s === STATUS.HASHING) {
-        actions += '<button class="btn btn-pause" data-action="pause">暂停</button>';
-      }
-      actions += '<button class="btn btn-cancel" data-action="cancel">取消</button>';
+    if (s === STATUS.PAUSED) {
+      return `
+        <button class="btn btn-resume" data-action="resume">继续</button>
+        <button class="btn btn-cancel" data-action="cancel">取消</button>
+      `;
     }
 
-    return actions;
+    if (s === STATUS.UPLOADING || s === STATUS.HASHING) {
+      return `
+        <button class="btn btn-pause" data-action="pause">暂停</button>
+        <button class="btn btn-cancel" data-action="cancel">取消</button>
+      `;
+    }
+
+    if (s === STATUS.PENDING) {
+      return `<button class="btn btn-cancel" data-action="cancel">取消</button>`;
+    }
+
+    return '';
   }
 
   function attachActions(item, uploader) {
@@ -111,13 +130,8 @@
     if (fileArr.length === 0) return;
 
     fileArr.forEach((file) => {
-      const activeCount = Array.from(uploaders.values()).filter(
-        (u) => u.status === STATUS.UPLOADING || u.status === STATUS.HASHING
-      ).length;
-
       const callbacks = {
-        onStatusChange: () => renderFileItem(uploader),
-        onProgress: () => renderFileItem(uploader),
+        onUpdate: () => renderFileItem(uploader),
         onSuccess: () => {
           renderFileItem(uploader);
           showToast(`${file.name} 上传成功`);
@@ -138,36 +152,18 @@
   }
 
   function tryProcessNextPending() {
-    const activeCount = Array.from(uploaders.values()).filter(
+    const activeFiles = window._activeFiles;
+    const activeCount = Array.from(activeFiles.values()).filter(
       (u) => u.status === STATUS.UPLOADING
     ).length;
     if (activeCount >= MAX_CONCURRENT_FILES) return;
 
     for (const u of uploaders.values()) {
       if (u.status === STATUS.PENDING) {
+        activeFiles.set(u.uploadId, u);
         u.status = STATUS.UPLOADING;
         renderFileItem(u);
-        u.checkStatus().then(async (statusRes) => {
-          if (statusRes.status === 'uploaded') {
-            u.uploadedChunks = new Set(
-              Array.from({ length: u.totalChunks }, (_, i) => i)
-            );
-            u.progress = 100;
-            u.uploadedSize = u.file.size;
-            u.status = STATUS.SUCCESS;
-            renderFileItem(u);
-            showToast(`${u.file.name} 秒传成功`);
-            tryProcessNextPending();
-            return;
-          }
-          if (statusRes.uploadedChunks) {
-            u.uploadedChunks = new Set([
-              ...u.uploadedChunks,
-              ...statusRes.uploadedChunks,
-            ]);
-          }
-          await u.uploadMissingChunks();
-        }).catch((err) => {
+        u._queryAndProceed().catch((err) => {
           u.status = STATUS.FAILED;
           renderFileItem(u);
           showToast(`${u.file.name}: ${err.message}`);

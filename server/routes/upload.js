@@ -1,5 +1,6 @@
 const express = require('express');
 const multer = require('multer');
+const fs = require('fs');
 const router = express.Router();
 const {
   uploaders,
@@ -108,12 +109,20 @@ router.post('/merge', async (req, res) => {
     const finalPath = await mergeChunks(fileHash, total, fileName);
 
     const serverHash = await computeFileHash(finalPath);
+    const mergedStats = fs.statSync(finalPath);
     if (serverHash !== fileHash) {
       cleanupFinalFile(fileHash);
       cleanupChunks(fileHash);
       return res.status(500).json({
         code: 500,
         message: 'Hash 校验失败，文件可能已损坏',
+        debug: {
+          expectedHash: fileHash,
+          actualHash: serverHash,
+          hashAlgorithm: 'SHA-256',
+          mergedFileSize: mergedStats.size,
+          expectedFileSize: fileSize ? parseInt(fileSize) : null,
+        },
       });
     }
 

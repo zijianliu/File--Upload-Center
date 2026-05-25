@@ -108,7 +108,10 @@ function hasCompleteFile(fileHash) {
   const dir = UPLOAD_DIR;
   if (!fs.existsSync(dir)) return false;
   const files = fs.readdirSync(dir);
-  return files.some((f) => f.startsWith(fileHash));
+  return files.some((f) => {
+    const nameNoExt = f.replace(/\.[^/.]+$/, '');
+    return nameNoExt === fileHash;
+  });
 }
 
 module.exports = {

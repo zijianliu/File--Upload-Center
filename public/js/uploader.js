@@ -17,66 +17,46 @@
   };
 
   const activeFiles = new Map();
-  let workerUrl = null;
 
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+    return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+
+  let workerUrl = null;
   function getWorkerUrl() {
     if (workerUrl) return workerUrl;
     const workerCode = `
       self.onmessage = async function(e) {
         const file = e.data.file;
-        const hash = await computeHash(file);
-        self.postMessage({ hash });
+        const chunkSize = 2 * 1024 * 1024;
+        const totalChunks = Math.ceil(file.size / chunkSize);
+        let loaded = 0;
+
+        if (file.size < 512 * 1024 * 1024) {
+          const reader = new FileReader();
+          reader.onload = async (ev) => {
+            try {
+              const buf = ev.target.result;
+              const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+              const hashArray = Array.from(new Uint8Array(hashBuf));
+              const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+              self.postMessage({ type: 'done', hash: hashHex });
+            } catch (err) {
+              self.postMessage({ type: 'error', message: err.message });
+            }
+          };
+          reader.onerror = () => {
+            self.postMessage({ type: 'error', message: '文件读取失败' });
+          };
+          reader.readAsArrayBuffer(file);
+          return;
+        }
+
+        self.postMessage({ type: 'error', message: '文件超过 512MB，暂不支持' });
       };
-
-      async function computeHash(file) {
-        const chunkSize = 2 * 1024 * 1024;
-        const totalChunks = Math.ceil(file.size / chunkSize);
-        const hashBuffer = new Uint8Array(0);
-
-        if (window.crypto && window.crypto.subtle) {
-          const chunks = [];
-          for (let i = 0; i < totalChunks; i++) {
-            const start = i * chunkSize;
-            const end = Math.min(start + chunkSize, file.size);
-            const chunk = file.slice(start, end);
-            chunks.push(await chunk.arrayBuffer());
-          }
-          const combined = new Uint8Array(file.size);
-          let offset = 0;
-          for (const buf of chunks) {
-            combined.set(new Uint8Array(buf), offset);
-            offset += buf.byteLength;
-          }
-          return await simpleHash(combined);
-        } else {
-          return await simpleHashFile(file);
-        }
-      }
-
-      async function simpleHashFile(file) {
-        const chunkSize = 2 * 1024 * 1024;
-        const totalChunks = Math.ceil(file.size / chunkSize);
-        let h = 0;
-        for (let i = 0; i < totalChunks; i++) {
-          const start = i * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const chunk = file.slice(start, end);
-          const buf = await chunk.arrayBuffer();
-          const view = new DataView(buf);
-          for (let j = 0; j < buf.byteLength; j += 4) {
-            h = ((h << 5) - h + (view.getUint32(j, true) | 0)) | 0;
-          }
-        }
-        return Math.abs(h).toString(36) + '_' + file.size;
-      }
-
-      function simpleHash(bytes) {
-        let h = 0;
-        for (let i = 0; i < bytes.length; i++) {
-          h = ((h << 5) - h + bytes[i]) | 0;
-        }
-        return Math.abs(h).toString(36) + '_' + bytes.length;
-      }
     `;
     const blob = new Blob([workerCode], { type: 'application/javascript' });
     workerUrl = URL.createObjectURL(blob);
@@ -87,26 +67,116 @@
     return new Promise((resolve, reject) => {
       try {
         const worker = new Worker(getWorkerUrl());
-        worker.onmessage = function (e) {
-          resolve(e.data.hash);
+        let finished = false;
+
+        const timeout = setTimeout(() => {
+          if (!finished) {
+            worker.terminate();
+            reject(new Error('哈希计算超时'));
+          }
+        }, 300000);
+
+        worker.onmessage = (e) => {
+          if (e.data.type === 'done') {
+            finished = true;
+            clearTimeout(timeout);
+            resolve(e.data.hash);
+            worker.terminate();
+          } else if (e.data.type === 'error') {
+            finished = true;
+            clearTimeout(timeout);
+            reject(new Error(e.data.message));
+            worker.terminate();
+          }
+        };
+
+        worker.onerror = (err) => {
+          finished = true;
+          clearTimeout(timeout);
+          reject(new Error('Worker 错误'));
           worker.terminate();
         };
-        worker.onerror = function (err) {
-          reject(err);
-          worker.terminate();
-        };
+
         worker.postMessage({ file });
-      } catch {
-        reject(new Error('Worker 创建失败'));
+      } catch (err) {
+        reject(err);
       }
     });
   }
 
-  function formatSize(bytes) {
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-    if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
-    return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  function uploadChunkXhr(fileHash, chunkIndex, totalChunks, chunkBlob, signal, onProgress) {
+    return new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append('fileHash', fileHash);
+      formData.append('chunkIndex', String(chunkIndex));
+      formData.append('totalChunks', String(totalChunks));
+      formData.append('chunk', chunkBlob);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload/chunk');
+
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) {
+          onProgress(e.loaded, e.total);
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const data = JSON.parse(xhr.responseText);
+            resolve(data);
+          } catch (e) {
+            reject(new Error('响应解析失败'));
+          }
+        } else {
+          let msg = '分片上传失败';
+          try {
+            const err = JSON.parse(xhr.responseText);
+            msg = err.message || msg;
+          } catch (_) {}
+          reject(new Error(msg));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.ontimeout = () => reject(new Error('请求超时'));
+      xhr.onabort = () => {
+        const err = new Error('上传被中断');
+        err.name = 'AbortError';
+        reject(err);
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', () => xhr.abort());
+      }
+
+      xhr.send(formData);
+    });
+  }
+
+  function mergeChunksRequest(fileHash, totalChunks, fileName, fileSize) {
+    return fetch('/api/upload/merge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileHash, totalChunks, fileName, fileSize }),
+    }).then(r => r.json());
+  }
+
+  function cancelRequest(fileHash) {
+    return fetch('/api/upload/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileHash }),
+    }).then(r => r.json()).catch(() => ({}));
+  }
+
+  function checkStatusRequest(fileHash, totalChunks, fileName) {
+    return fetch(
+      '/api/upload/status?fileHash=' + encodeURIComponent(fileHash) +
+      '&totalChunks=' + encodeURIComponent(totalChunks) +
+      '&fileName=' + encodeURIComponent(fileName)
+    ).then(r => r.json());
   }
 
   class FileUploader {
@@ -116,251 +186,317 @@
       this.fileHash = null;
       this.totalChunks = Math.ceil(file.size / CHUNK_SIZE);
       this.chunkSize = CHUNK_SIZE;
-      this.uploadedChunks = new Set();
+      this.uploadedChunkIndexes = new Set();
+      this.uploadingChunkProgress = new Map();
       this.failedChunks = new Map();
       this.status = STATUS.HASHING;
       this.progress = 0;
-      this.uploadedSize = 0;
+      this.hashProgress = 0;
+      this.uploadedBytes = 0;
       this.paused = false;
       this.canceled = false;
+      this.userPaused = false;
       this.abortControllers = new Map();
-      this.uploadId = 'u_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      this.uploadId = 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      this.uploadQueue = [];
+      this.queueCursor = 0;
+      this._destroyed = false;
+      this._mergeInProgress = false;
+    }
+
+    _notify() {
+      if (this._destroyed) return;
+      this.callbacks.onUpdate?.();
+    }
+
+    _setStatus(s) {
+      if (this._destroyed && s !== STATUS.CANCELED) return;
+      this.status = s;
+      this._notify();
+    }
+
+    _recalcProgress() {
+      let uploaded = this.uploadedChunkIndexes.size * this.chunkSize;
+      if (uploaded > this.file.size) uploaded = this.file.size;
+
+      for (const [idx, info] of this.uploadingChunkProgress) {
+        if (!this.uploadedChunkIndexes.has(idx)) {
+          uploaded += info.loaded || 0;
+        }
+      }
+      if (uploaded > this.file.size) uploaded = this.file.size;
+
+      this.uploadedBytes = uploaded;
+      this.progress = Math.min(100, Math.floor((uploaded / this.file.size) * 100));
+    }
+
+    _setUploadProgress(chunkIndex, loaded, total) {
+      this.uploadingChunkProgress.set(chunkIndex, { loaded, total });
+      this._recalcProgress();
+      this._notify();
+    }
+
+    _markChunkUploaded(chunkIndex, skipped) {
+      this.uploadingChunkProgress.delete(chunkIndex);
+      if (!skipped) {
+        this.uploadedChunkIndexes.add(chunkIndex);
+      }
+      this._recalcProgress();
+      this._notify();
     }
 
     async start() {
       try {
-        this.callbacks.onStatusChange?.(this.status);
+        this._notify();
         this.fileHash = await computeFileHash(this.file);
+        this.hashProgress = 100;
+        this._notify();
 
         const activeCount = Array.from(activeFiles.values()).filter(
           (u) => u.status === STATUS.UPLOADING
         ).length;
+
         if (activeCount >= MAX_CONCURRENT_FILES) {
-          this.status = STATUS.PENDING;
-          this.callbacks.onStatusChange?.(this.status);
-          this.callbacks.onPendingQueue?.();
+          this._setStatus(STATUS.PENDING);
+          activeFiles.set(this.uploadId, this);
           return;
         }
 
-        this.status = STATUS.UPLOADING;
-        this.callbacks.onStatusChange?.(this.status);
+        activeFiles.set(this.uploadId, this);
+        this._setStatus(STATUS.UPLOADING);
 
-        const statusRes = await this.checkStatus();
-
-        if (statusRes.status === 'uploaded') {
-          this.uploadedChunks = new Set(
-            Array.from({ length: this.totalChunks }, (_, i) => i)
-          );
-          this.progress = 100;
-          this.uploadedSize = this.file.size;
-          this.status = STATUS.SUCCESS;
-          this.callbacks.onProgress?.(this.progress, this.uploadedSize);
-          this.callbacks.onStatusChange?.(this.status);
-          this.callbacks.onSuccess?.();
-          return;
-        }
-
-        if (statusRes.uploadedChunks && statusRes.uploadedChunks.length > 0) {
-          this.uploadedChunks = new Set(statusRes.uploadedChunks);
-          this.uploadedSize = this.uploadedChunks.size * CHUNK_SIZE;
-          if (this.uploadedSize > this.file.size) this.uploadedSize = this.file.size;
-          this.progress = Math.round((this.uploadedSize / this.file.size) * 100);
-          this.callbacks.onProgress?.(this.progress, this.uploadedSize);
-        }
-
-        await this.uploadMissingChunks();
+        await this._queryAndProceed();
       } catch (err) {
-        if (err.name !== 'AbortError') {
-          this.status = STATUS.FAILED;
-          this.callbacks.onStatusChange?.(this.status);
-          this.callbacks.onError?.(err.message || '上传失败');
-        }
+        if (this.canceled) return;
+        this._setStatus(STATUS.FAILED);
+        this.callbacks.onError?.(err.message || '哈希计算失败');
       }
     }
 
-    async checkStatus() {
-      const res = await fetch(
-        `/api/upload/status?fileHash=${this.fileHash}&totalChunks=${this.totalChunks}&fileName=${encodeURIComponent(this.file.name)}`
+    async _queryAndProceed() {
+      const statusRes = await checkStatusRequest(
+        this.fileHash,
+        this.totalChunks,
+        this.file.name
       );
-      const data = await res.json();
-      if (data.code !== 0) throw new Error(data.message || '查询状态失败');
-      return data.data;
+
+      if (statusRes.code !== 0) {
+        throw new Error(statusRes.message || '查询状态失败');
+      }
+
+      const data = statusRes.data;
+
+      if (data.status === 'uploaded') {
+        for (let i = 0; i < this.totalChunks; i++) {
+          this.uploadedChunkIndexes.add(i);
+        }
+        this._recalcProgress();
+        this._setStatus(STATUS.SUCCESS);
+        this.callbacks.onSuccess?.();
+        activeFiles.delete(this.uploadId);
+        return;
+      }
+
+      if (data.uploadedChunks && data.uploadedChunks.length > 0) {
+        for (const idx of data.uploadedChunks) {
+          this.uploadedChunkIndexes.add(idx);
+        }
+        this._recalcProgress();
+        this._notify();
+      }
+
+      await this._uploadMissingChunks();
     }
 
-    async uploadMissingChunks() {
+    async _uploadMissingChunks() {
+      if (this.canceled) return;
+      if (this.userPaused) return;
+
       const missing = [];
       for (let i = 0; i < this.totalChunks; i++) {
-        if (!this.uploadedChunks.has(i)) {
+        if (!this.uploadedChunkIndexes.has(i)) {
           missing.push(i);
         }
       }
 
       if (missing.length === 0) {
-        await this.mergeChunks();
+        await this._doMerge();
         return;
       }
 
-      let cursor = 0;
-
-      const uploadNext = async () => {
-        while (cursor < missing.length) {
-          if (this.paused) return;
-          if (this.canceled) return;
-
-          const idx = missing[cursor++];
-          await this.uploadChunk(idx);
-        }
-      };
+      this.uploadQueue = missing;
+      this.queueCursor = 0;
 
       const workers = [];
-      for (let w = 0; w < Math.min(CONCURRENT_CHUNKS, missing.length); w++) {
-        workers.push(uploadNext());
+      const concurrency = Math.min(CONCURRENT_CHUNKS, missing.length);
+
+      for (let w = 0; w < concurrency; w++) {
+        workers.push(this._worker());
       }
+
       await Promise.all(workers);
 
-      if (this.paused) return;
       if (this.canceled) return;
+      if (this.userPaused) return;
+      if (this._mergeInProgress) return;
 
-      if (this.uploadedChunks.size === this.totalChunks) {
-        await this.mergeChunks();
+      if (this.uploadedChunkIndexes.size === this.totalChunks) {
+        await this._doMerge();
       }
     }
 
-    async uploadChunk(chunkIndex, retry = 0) {
+    async _worker() {
+      while (this.queueCursor < this.uploadQueue.length) {
+        if (this.canceled) return;
+        if (this.userPaused) return;
+
+        const idx = this.uploadQueue[this.queueCursor++];
+
+        if (this.uploadedChunkIndexes.has(idx)) continue;
+
+        try {
+          await this._uploadSingleChunk(idx, 0);
+        } catch (err) {
+          if (this.canceled || this.userPaused) return;
+
+          if (err.name === 'AbortError') return;
+
+          this.failedChunks.set(idx, err.message);
+          this._setStatus(STATUS.FAILED);
+          this.callbacks.onError?.(err.message || ('分片 ' + idx + ' 上传失败'));
+          return;
+        }
+      }
+    }
+
+    async _uploadSingleChunk(chunkIndex, retry) {
       const start = chunkIndex * this.chunkSize;
       const end = Math.min(start + this.chunkSize, this.file.size);
       const chunkBlob = this.file.slice(start, end);
-
-      const formData = new FormData();
-      formData.append('fileHash', this.fileHash);
-      formData.append('chunkIndex', chunkIndex);
-      formData.append('totalChunks', this.totalChunks);
-      formData.append('chunk', chunkBlob);
 
       const controller = new AbortController();
       this.abortControllers.set(chunkIndex, controller);
 
       try {
-        const res = await fetch('/api/upload/chunk', {
-          method: 'POST',
-          body: formData,
-          signal: controller.signal,
-        });
+        const data = await uploadChunkXhr(
+          this.fileHash,
+          chunkIndex,
+          this.totalChunks,
+          chunkBlob,
+          controller.signal,
+          (loaded, total) => this._setUploadProgress(chunkIndex, loaded, total)
+        );
 
         this.abortControllers.delete(chunkIndex);
 
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.message || `分片 ${chunkIndex} 上传失败`);
-        }
-
-        const data = await res.json();
         if (data.code !== 0) {
-          throw new Error(data.message || `分片 ${chunkIndex} 上传失败`);
+          throw new Error(data.message || ('分片 ' + chunkIndex + ' 上传失败'));
         }
 
-        if (!data.data.skipped) {
-          this.uploadedChunks.add(chunkIndex);
-          this.uploadedSize += end - start;
-          if (this.uploadedSize > this.file.size) this.uploadedSize = this.file.size;
-          this.progress = Math.round((this.uploadedSize / this.file.size) * 100);
-          this.callbacks.onProgress?.(this.progress, this.uploadedSize);
-        }
+        this._markChunkUploaded(chunkIndex, data.data.skipped);
       } catch (err) {
         this.abortControllers.delete(chunkIndex);
+        this.uploadingChunkProgress.delete(chunkIndex);
 
         if (err.name === 'AbortError') {
-          if (!this.canceled && !this.paused) {
-            if (retry < MAX_RETRY_TIMES) {
-              return this.uploadChunk(chunkIndex, retry + 1);
-            }
-            this.failedChunks.set(chunkIndex, err.message);
-          }
           throw err;
         }
 
         if (retry < MAX_RETRY_TIMES) {
-          return this.uploadChunk(chunkIndex, retry + 1);
+          return this._uploadSingleChunk(chunkIndex, retry + 1);
         }
 
-        this.failedChunks.set(chunkIndex, err.message);
-        throw new Error(`分片 ${chunkIndex} 上传失败：${err.message}`);
+        throw err;
       }
     }
 
-    async mergeChunks() {
-      const res = await fetch('/api/upload/merge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileHash: this.fileHash,
-          totalChunks: this.totalChunks,
-          fileName: this.file.name,
-          fileSize: this.file.size,
-        }),
-      });
+    async _doMerge() {
+      if (this.canceled) return;
+      if (this._destroyed) return;
+      if (this._mergeInProgress) return;
 
-      const data = await res.json();
+      this._mergeInProgress = true;
 
-      if (data.code !== 0) {
-        this.status = STATUS.FAILED;
-        this.callbacks.onStatusChange?.(this.status);
-        this.callbacks.onError?.(data.message || '合并失败');
-        return;
+      try {
+        const data = await mergeChunksRequest(
+          this.fileHash,
+          this.totalChunks,
+          this.file.name,
+          this.file.size
+        );
+
+        if (this._destroyed) return;
+
+        if (data.code !== 0) {
+          throw new Error(data.message || '合并失败');
+        }
+
+        this.uploadedChunkIndexes = new Set(
+          Array.from({ length: this.totalChunks }, (_, i) => i)
+        );
+        this.uploadedBytes = this.file.size;
+        this.progress = 100;
+        this._setStatus(STATUS.SUCCESS);
+        this.callbacks.onSuccess?.();
+        activeFiles.delete(this.uploadId);
+      } catch (err) {
+        if (this.canceled || this._destroyed) return;
+        this._mergeInProgress = false;
+        this._setStatus(STATUS.FAILED);
+        this.callbacks.onError?.(err.message || '合并失败');
       }
-
-      this.progress = 100;
-      this.uploadedSize = this.file.size;
-      this.status = STATUS.SUCCESS;
-      this.callbacks.onProgress?.(this.progress, this.uploadedSize);
-      this.callbacks.onStatusChange?.(this.status);
-      this.callbacks.onSuccess?.();
     }
 
     pause() {
-      if (this.status !== STATUS.UPLOADING) return;
-      this.paused = true;
+      if (this.status !== STATUS.UPLOADING && this.status !== STATUS.HASHING) return;
+      this.userPaused = true;
       this.abortControllers.forEach((ctrl) => ctrl.abort());
       this.abortControllers.clear();
-      this.status = STATUS.PAUSED;
-      this.callbacks.onStatusChange?.(this.status);
+      this._setStatus(STATUS.PAUSED);
     }
 
     async resume() {
       if (this.status !== STATUS.PAUSED) return;
+      this.userPaused = false;
       this.paused = false;
-      this.status = STATUS.UPLOADING;
-      this.callbacks.onStatusChange?.(this.status);
+      this._setStatus(STATUS.UPLOADING);
 
-      const statusRes = await this.checkStatus();
-      if (statusRes.uploadedChunks) {
-        this.uploadedChunks = new Set([
-          ...this.uploadedChunks,
-          ...statusRes.uploadedChunks,
-        ]);
-      }
+      try {
+        const statusRes = await checkStatusRequest(
+          this.fileHash,
+          this.totalChunks,
+          this.file.name
+        );
 
-      await this.uploadMissingChunks();
+        if (statusRes.code === 0 && statusRes.data.uploadedChunks) {
+          for (const idx of statusRes.data.uploadedChunks) {
+            this.uploadedChunkIndexes.add(idx);
+          }
+          this._recalcProgress();
+          this._notify();
+        }
+      } catch (_) {}
+
+      this._uploadMissingChunks();
     }
 
     async cancel() {
+      if (this.canceled) return;
       this.canceled = true;
-      this.paused = true;
+      this.userPaused = true;
+      this._destroyed = true;
+
       this.abortControllers.forEach((ctrl) => ctrl.abort());
       this.abortControllers.clear();
 
       try {
         if (this.fileHash) {
-          await fetch('/api/upload/cancel', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fileHash: this.fileHash }),
-          });
+          await cancelRequest(this.fileHash);
         }
       } catch (_) {}
 
-      this.status = STATUS.CANCELED;
-      this.callbacks.onStatusChange?.(this.status);
+      this._setStatus(STATUS.CANCELED);
+      activeFiles.delete(this.uploadId);
     }
   }
 
@@ -373,4 +509,5 @@
     STATUS,
   };
   window.formatSize = formatSize;
+  window._activeFiles = activeFiles;
 })();

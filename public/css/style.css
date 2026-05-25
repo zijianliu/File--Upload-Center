@@ -236,3 +236,25 @@ body {
 .toast.show {
   opacity: 1;
 }
+
+.hash-progress {
+  width: 100%;
+  height: 8px;
+  background: #fff8e1;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+  position: relative;
+}
+
+.hash-progress::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: var(--hash-p, 0%);
+  background: linear-gradient(90deg, #ffb74d, #f57c00);
+  border-radius: 4px;
+  transition: width 0.25s;
+}
